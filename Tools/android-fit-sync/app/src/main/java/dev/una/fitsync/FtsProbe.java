@@ -9,6 +9,7 @@ import android.bluetooth.BluetoothGattService;
 import android.bluetooth.BluetoothProfile;
 import android.bluetooth.BluetoothStatusCodes;
 import android.content.Context;
+import android.net.Uri;
 import android.os.Build;
 
 import java.nio.ByteBuffer;
@@ -30,6 +31,9 @@ final class FtsProbe {
     interface Listener {
         void log(String message);
         void files(List<FitFile> names);
+        void directory(String path, List<WatchEntry> entries);
+        void downloaded(String path, byte[] bytes);
+        void changed(String directory);
         void progress(String message);
         void imported(FitFile file, byte[] bytes);
     }
@@ -40,6 +44,8 @@ final class FtsProbe {
     private static final UUID CCCD = UUID.fromString("00002902-0000-1000-8000-00805f9b34fb");
     private static final int READ_WINDOW = 4096;
     private static final int MAX_FIT_BYTES = 4 * 1024 * 1024;
+    private static final int MAX_FILE_BYTES = 16 * 1024 * 1024;
+    private static final int MAX_PATH_BYTES = 180;
 
     private final Context context;
     private final Listener listener;
@@ -53,6 +59,7 @@ final class FtsProbe {
     private CompletableFuture<Integer> version;
     private CompletableFuture<List<Entry>> listing;
     private CompletableFuture<long[]> digest;
+    private CompletableFuture<byte[]> operation;
     private volatile ReadTransfer reading;
     private List<Entry> entries;
     private final AtomicBoolean cancelled = new AtomicBoolean();
@@ -176,6 +183,202 @@ final class FtsProbe {
         });
     }
 
+    static String childPath(String parent, String name) {
+        if (name.isEmpty() || name.equals(".") || name.equals("..") || name.contains("/")
+                || name.indexOf('\0') >= 0 || name.indexOf('\\') >= 0)
+            throw new IllegalArgumentException("Invalid watch file name");
+        return (parent.equals("/") ? "" : parent) + "/" + name;
+    }
+
+    private static byte[] pathBytes(String path) {
+        if (path == null || !path.startsWith("/") || path.contains("//")
+                || path.contains("/./") || path.contains("/../")
+                || path.endsWith("/.") || path.endsWith("/..") || path.indexOf('\0') >= 0
+                || path.indexOf('\\') >= 0) throw new IllegalArgumentException("Invalid watch path");
+        byte[] bytes = path.getBytes(StandardCharsets.UTF_8);
+        if (bytes.length > MAX_PATH_BYTES) throw new IllegalArgumentException("Watch path is too long");
+        return bytes;
+    }
+
+    private void enqueue(String action, Work work) {
+        int generation = cancellationGeneration.get();
+        worker.execute(() -> {
+            if (generation != cancellationGeneration.get()) return;
+            if (!ready) { listener.progress("Connect to the watch first"); return; }
+            cancelled.set(false);
+            try { work.run(); }
+            catch (Exception error) {
+                log(action + " failed: " + error.getMessage());
+                listener.progress(action + " failed: " + error.getMessage());
+            } finally { reading = null; operation = null; }
+        });
+    }
+
+    private interface Work { void run() throws Exception; }
+
+    void browse(String path) {
+        enqueue("Browse", () -> {
+            List<WatchEntry> found = new ArrayList<>();
+            for (Entry entry : listDirectory(new String(pathBytes(path), StandardCharsets.UTF_8))) {
+                checkCancelled();
+                found.add(new WatchEntry(entry.name, entry.directory, entry.size));
+            }
+            listener.directory(path, found);
+        });
+    }
+
+    void download(String path, long size) {
+        enqueue("Download", () -> {
+            byte[] bytes = verifiedRead(path, size, MAX_FILE_BYTES);
+            listener.downloaded(path, bytes);
+        });
+    }
+
+    void importBrowsedFit(String path, long size) {
+        if (!path.toLowerCase(java.util.Locale.ROOT).endsWith(".fit")
+                || size <= 0 || size > MAX_FIT_BYTES) {
+            listener.progress("Only FIT files up to 4 MB can be imported");
+            return;
+        }
+        enqueue("Import", () -> listener.imported(new FitFile(path, size),
+                verifiedRead(path, size, MAX_FIT_BYTES)));
+    }
+
+    private byte[] verifiedRead(String path, long size, int limit) throws Exception {
+        pathBytes(path);
+        if (size < 0 || size > limit) throw new IllegalArgumentException("File exceeds "
+                + (limit / 1024 / 1024) + " MB limit");
+        byte[] bytes = size == 0 ? new byte[0] : readFile(new FitFile(path, size));
+        checkCancelled();
+        reading = null;
+        long[] expected = digestFile(path);
+        checkCancelled();
+        CRC32 crc = new CRC32();
+        crc.update(bytes);
+        if (expected[0] != bytes.length || expected[1] != crc.getValue())
+            throw new IllegalStateException("Watch digest CRC-32/size mismatch");
+        return bytes;
+    }
+
+    private boolean exists(String path) throws Exception {
+        int slash = path.lastIndexOf('/');
+        for (Entry entry : listDirectory(parent(path))) {
+            if (entry.name.equals(path.substring(slash + 1))) return true;
+        }
+        return false;
+    }
+
+    private static String parent(String path) {
+        int slash = path.lastIndexOf('/');
+        return slash == 0 ? "/" : path.substring(0, slash);
+    }
+
+    private byte[] command(int code, byte[] body, int response, int minLength) throws Exception {
+        operation = new CompletableFuture<>();
+        byte[] packet = new byte[body.length + 1];
+        packet[0] = (byte) code;
+        System.arraycopy(body, 0, packet, 1, body.length);
+        writeCommand(packet);
+        byte[] reply = await(operation, 15, "FTS command " + code);
+        checkCancelled();
+        if ((reply[0] & 0xff) != response || reply.length < minLength || (reply[1] & 0xff) != 1)
+            throw new IllegalStateException("Watch status " + (reply.length > 1 ? reply[1] & 0xff : -1));
+        return reply;
+    }
+
+    void mkdir(String path) {
+        enqueue("Create folder", () -> {
+            byte[] name = pathBytes(path);
+            if (path.equals("/") || exists(path)) throw new IllegalStateException("Destination already exists");
+            ByteBuffer body = ByteBuffer.allocate(15 + name.length).order(ByteOrder.LITTLE_ENDIAN);
+            body.put((byte) 0).putShort((short) name.length).putInt(0)
+                    .putLong(System.currentTimeMillis() * 1000000L).put(name);
+            command(0x40, body.array(), 0x41, 16);
+            listener.progress("Created " + path);
+            listener.changed(parent(path));
+        });
+    }
+
+    void move(String oldPath, String newPath) {
+        enqueue("Move", () -> {
+            byte[] oldName = pathBytes(oldPath);
+            byte[] newName = pathBytes(newPath);
+            if (oldPath.equals("/") || newPath.equals("/") || oldPath.equals(newPath)
+                    || newPath.startsWith(oldPath + "/")
+                    || oldName.length + newName.length + 7 > 217)
+                throw new IllegalArgumentException("Invalid or too-long move");
+            if (exists(newPath)) throw new IllegalStateException("Destination already exists");
+            ByteBuffer body = ByteBuffer.allocate(6 + oldName.length + newName.length)
+                    .order(ByteOrder.LITTLE_ENDIAN);
+            body.put((byte) 0).putShort((short) oldName.length).putShort((short) newName.length)
+                    .put(oldName).put((byte) 0).put(newName);
+            command(0x60, body.array(), 0x61, 2);
+            listener.progress("Moved to " + newPath);
+            listener.changed(parent(oldPath));
+        });
+    }
+
+    void delete(String path) {
+        enqueue("Delete", () -> {
+            byte[] name = pathBytes(path);
+            if (path.equals("/")) throw new IllegalArgumentException("Cannot delete root");
+            ByteBuffer body = ByteBuffer.allocate(3 + name.length).order(ByteOrder.LITTLE_ENDIAN);
+            body.put((byte) 0).putShort((short) name.length).put(name);
+            command(0x30, body.array(), 0x31, 2);
+            listener.progress("Deleted " + path);
+            listener.changed(parent(path));
+        });
+    }
+
+    void upload(Uri uri, String path) {
+        enqueue("Upload", () -> {
+            byte[] name = pathBytes(path);
+            if (path.equals("/") || exists(path)) throw new IllegalStateException("Destination already exists");
+            byte[] bytes;
+            try (java.io.InputStream input = context.getContentResolver().openInputStream(uri);
+                 java.io.ByteArrayOutputStream output = new java.io.ByteArrayOutputStream()) {
+                if (input == null) throw new IllegalStateException("Cannot open selected file");
+                byte[] buffer = new byte[8192];
+                int n;
+                while ((n = input.read(buffer)) != -1) {
+                    checkCancelled();
+                    if (output.size() + n > MAX_FILE_BYTES)
+                        throw new IllegalArgumentException("Upload exceeds 16 MB limit");
+                    output.write(buffer, 0, n);
+                }
+                bytes = output.toByteArray();
+            }
+            ByteBuffer start = ByteBuffer.allocate(19 + name.length).order(ByteOrder.LITTLE_ENDIAN);
+            start.put((byte) 0).putShort((short) name.length).putInt(0)
+                    .putLong(System.currentTimeMillis() * 1000000L).putInt(bytes.length).put(name);
+            byte[] ack = command(0x20, start.array(), 0x21, 20);
+            if (ByteBuffer.wrap(ack).order(ByteOrder.LITTLE_ENDIAN).getInt(4) != 0)
+                throw new IllegalStateException("Unexpected upload offset");
+            int offset = 0;
+            while (offset < bytes.length) {
+                checkCancelled();
+                int count = Math.min(180, bytes.length - offset);
+                ByteBuffer part = ByteBuffer.allocate(11 + count).order(ByteOrder.LITTLE_ENDIAN);
+                part.put((byte) 1).putShort((short) 0).putInt(offset).putInt(count)
+                        .put(bytes, offset, count);
+                ack = command(0x22, part.array(), 0x21, 20);
+                ByteBuffer response = ByteBuffer.wrap(ack).order(ByteOrder.LITTLE_ENDIAN);
+                if (response.getInt(4) != offset || response.getInt(16) != bytes.length - offset - count)
+                    throw new IllegalStateException("Upload acknowledgment mismatch");
+                offset += count;
+                if (offset % 8192 < count || offset == bytes.length)
+                    listener.progress("Uploading " + offset + " / " + bytes.length + " bytes");
+            }
+            long[] digest = digestFile(path);
+            CRC32 crc = new CRC32();
+            crc.update(bytes);
+            if (digest[0] != bytes.length || digest[1] != crc.getValue())
+                throw new IllegalStateException("Uploaded file did not pass watch CRC-32 verification");
+            listener.progress("Uploaded and verified " + path);
+            listener.changed(parent(path));
+        });
+    }
+
     void inspectDailyHealth() {
         int generation = cancellationGeneration.get();
         worker.execute(() -> {
@@ -224,6 +427,7 @@ final class FtsProbe {
         if (current != null) current.fail(new IllegalStateException("Transfer cancelled"));
         if (listing != null) listing.completeExceptionally(new IllegalStateException("Cancelled"));
         if (digest != null) digest.completeExceptionally(new IllegalStateException("Cancelled"));
+        if (operation != null) operation.completeExceptionally(new IllegalStateException("Cancelled"));
     }
 
     void importFit(FitFile file) {
@@ -302,7 +506,7 @@ final class FtsProbe {
     }
 
     private List<Entry> listDirectory(String path) throws Exception {
-        byte[] name = path.getBytes(StandardCharsets.UTF_8);
+        byte[] name = pathBytes(path);
         ByteBuffer packet = ByteBuffer.allocate(4 + name.length).order(ByteOrder.LITTLE_ENDIAN);
         packet.put((byte) 0x50).put((byte) 0).putShort((short) name.length).put(name);
         entries = new ArrayList<>();
@@ -357,6 +561,14 @@ final class FtsProbe {
     private void onTransfer(byte[] value) {
         if (value.length == 0) return;
         int command = value[0] & 0xff;
+        CompletableFuture<byte[]> pendingOperation = operation;
+        if (pendingOperation != null && !pendingOperation.isDone()
+                && (command == 0x20 || command == 0x21 || command == 0x30
+                    || command == 0x31 || command == 0x40 || command == 0x41
+                    || command == 0x60 || command == 0x61)) {
+            pendingOperation.complete(value);
+            return;
+        }
         if (command == 0x11 && reading != null) {
             reading.accept(value);
             return;
@@ -540,6 +752,15 @@ final class FtsProbe {
             this.name = name;
             this.directory = directory;
             this.size = size;
+        }
+    }
+
+    static final class WatchEntry {
+        final String name;
+        final boolean directory;
+        final long size;
+        WatchEntry(String name, boolean directory, long size) {
+            this.name = name; this.directory = directory; this.size = size;
         }
     }
 

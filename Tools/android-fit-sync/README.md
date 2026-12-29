@@ -95,6 +95,25 @@ recordings in on-device IndexedDB. No recording is deleted from the watch.
 The user confirmed Bluetooth imports work. Long-transfer interruption and
 simultaneous use with the official app are not comprehensively tested.
 
+### Watch file manager
+
+Choose **Watch → Connect → Browse watch files** to inspect the entire watch
+filesystem, including folders outside the usual `Activity/YYYYMM/` scan.
+Tap a folder for open/rename/move/delete-empty-folder actions, or a file for
+download, FIT import, rename, move, or delete. The browser also offers upload
+and new-folder actions. Use the Android document picker to save downloads and
+select uploads. Downloads and completed uploads are verified against the watch's
+size and CRC-32 digest. Files are limited to 16 MB per transfer (FIT library
+imports remain limited to 4 MB).
+
+Uploads refuse an existing destination; rename/move also refuse an existing
+destination. Confirm moves and deletes explicitly. Delete permanently removes
+the watch copy; folders can only be removed when empty. An interrupted upload
+may leave a partial file that can be inspected and deleted manually. File
+operations use the watch's existing FTS v5 protocol and should not run alongside
+the official app's transfers. Browsing after an official sync can establish
+whether recordings were moved/renamed or removed, but does not stop that sync.
+
 Android requests `BLUETOOTH_CONNECT` (Nearby devices) and only the Health Connect
 write permissions needed for the selected export. No Internet, location, or
 broad storage permission is requested. The Android document picker supports

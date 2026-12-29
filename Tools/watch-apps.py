@@ -15,6 +15,8 @@ APPS = {
     "HikeMap": "HikeMap/Software/Apps/HikeMap-CMake",
     "RunMap": "RunMap/Software/Apps/RunMap-CMake",
     "MapManager": "MapManager/Software/Apps/MapManager-CMake",
+    "Spo2Check": "Spo2Check/Software/Apps/Spo2Check-CMake",
+    "WatchTemp": "WatchTemp/Software/Apps/WatchTemp-CMake",
 }
 
 

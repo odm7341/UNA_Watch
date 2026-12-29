@@ -27,6 +27,7 @@ import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.Button;
 import android.widget.LinearLayout;
+import android.widget.EditText;
 import android.widget.TextView;
 
 import androidx.webkit.WebViewAssetLoader;
@@ -46,6 +47,8 @@ public final class MainActivity extends Activity {
     private static final int CONNECT_REQUEST = 1;
     private static final int FILE_REQUEST = 2;
     private static final int EXPORT_REQUEST = 3;
+    private static final int WATCH_SAVE_REQUEST = 4;
+    private static final int WATCH_UPLOAD_REQUEST = 5;
     private static final String PAGE = "https://appassets.androidplatform.net/assets/dashboard/index.html";
     private BluetoothDevice selected;
     private FtsProbe probe;
@@ -59,6 +62,8 @@ public final class MainActivity extends Activity {
     private boolean dashboardReady;
     private Uri sharedUri;
     private HealthExporter healthExporter;
+    private byte[] watchSaveBytes;
+    private String watchDirectory = "/";
 
     private void healthStatus(String message) {
         if (isDestroyed()) return;
@@ -83,6 +88,23 @@ public final class MainActivity extends Activity {
             }
             @Override public void files(List<FtsProbe.FitFile> files) {
                 runOnUiThread(() -> showFiles(files));
+            }
+            @Override public void directory(String path, List<FtsProbe.WatchEntry> entries) {
+                runOnUiThread(() -> showWatchDirectory(path, entries));
+            }
+            @Override public void changed(String path) {
+                runOnUiThread(() -> probe.browse(path));
+            }
+            @Override public void downloaded(String path, byte[] bytes) {
+                runOnUiThread(() -> {
+                    watchSaveBytes = bytes;
+                    Intent save = new Intent(Intent.ACTION_CREATE_DOCUMENT);
+                    save.setType("application/octet-stream");
+                    save.addCategory(Intent.CATEGORY_OPENABLE);
+                    save.putExtra(Intent.EXTRA_TITLE, path.substring(path.lastIndexOf('/') + 1));
+                    try { startActivityForResult(save, WATCH_SAVE_REQUEST); }
+                    catch (Exception error) { watchSaveBytes = null; status.setText("Save picker unavailable"); }
+                });
             }
             @Override public void imported(FtsProbe.FitFile file, byte[] bytes) {
                 // No disk cache and no JS interface: only the verified bytes reach our local page.
@@ -360,7 +382,8 @@ public final class MainActivity extends Activity {
 
     private void watchMenu() {
         String[] actions = {"Choose bonded watch", "Connect", "Find activity FIT files",
-                "Disconnect", "Cancel transfer", "Copy connection log", "Find daily heart-rate files"};
+                "Disconnect", "Cancel transfer", "Copy connection log", "Find daily heart-rate files",
+                "Browse watch files"};
         new AlertDialog.Builder(this).setTitle("UNA Watch")
                 .setItems(actions, (dialog, which) -> {
                     switch (which) {
@@ -371,6 +394,7 @@ public final class MainActivity extends Activity {
                         }
                         case 2 -> probe.inspectActivities();
                         case 6 -> probe.inspectDailyHealth();
+                        case 7 -> probe.browse("/");
                         case 3 -> probe.disconnect();
                         case 4 -> probe.cancel();
                         case 5 -> {
@@ -381,6 +405,119 @@ public final class MainActivity extends Activity {
                         default -> { }
                     }
                 }).show();
+    }
+
+    private void showWatchDirectory(String path, List<FtsProbe.WatchEntry> entries) {
+        watchDirectory = path;
+        entries.sort(Comparator.comparing((FtsProbe.WatchEntry entry) -> !entry.directory)
+                .thenComparing(entry -> entry.name.toLowerCase(java.util.Locale.ROOT)));
+        String[] labels = new String[entries.size() + (path.equals("/") ? 0 : 1)];
+        int first = path.equals("/") ? 0 : 1;
+        if (first != 0) labels[0] = "↰  Parent folder";
+        for (int i = 0; i < entries.size(); i++) {
+            FtsProbe.WatchEntry entry = entries.get(i);
+            labels[i + first] = (entry.directory ? "📁  " : "📄  ") + entry.name
+                    + (entry.directory ? "" : "  ·  " + entry.size + " bytes");
+        }
+        new AlertDialog.Builder(this).setTitle("Watch: " + path)
+                .setItems(labels, (dialog, index) -> {
+                    if (index < first) {
+                        int slash = path.lastIndexOf('/');
+                        probe.browse(slash == 0 ? "/" : path.substring(0, slash));
+                    } else {
+                        FtsProbe.WatchEntry entry = entries.get(index - first);
+                        String target = FtsProbe.childPath(path, entry.name);
+                        if (entry.directory) watchFolderActions(target);
+                        else watchFileActions(target, entry.size);
+                    }
+                })
+                .setNeutralButton("Upload", (dialog, which) -> {
+                    Intent pick = new Intent(Intent.ACTION_OPEN_DOCUMENT);
+                    pick.setType("*/*");
+                    pick.addCategory(Intent.CATEGORY_OPENABLE);
+                    try { startActivityForResult(pick, WATCH_UPLOAD_REQUEST); }
+                    catch (Exception error) { status.setText("Upload picker unavailable"); }
+                })
+                .setPositiveButton("New folder", (dialog, which) ->
+                        watchNamePrompt("New folder name", "", name -> {
+                            String target = FtsProbe.childPath(path, name);
+                            probe.mkdir(target);
+                            status.setText("Creating " + target);
+                        }))
+                .setNegativeButton("Close", null).show();
+    }
+
+    private interface NameAction { void accept(String name); }
+
+    private void watchNamePrompt(String title, String initial, NameAction action) {
+        EditText input = new EditText(this);
+        input.setSingleLine(true);
+        input.setText(initial);
+        input.selectAll();
+        int padding = Math.round(getResources().getDisplayMetrics().density * 20);
+        LinearLayout box = new LinearLayout(this);
+        box.setPadding(padding, 0, padding, 0);
+        box.addView(input, new LinearLayout.LayoutParams(-1, -2));
+        new AlertDialog.Builder(this).setTitle(title).setView(box)
+                .setNegativeButton("Cancel", null)
+                .setPositiveButton("Continue", (dialog, which) -> {
+                    try { action.accept(input.getText().toString().trim()); }
+                    catch (IllegalArgumentException error) { status.setText(error.getMessage()); }
+                }).show();
+    }
+
+    private void watchFileActions(String path, long size) {
+        String[] actions = {"Download to phone", "Import FIT into library", "Rename",
+                "Move to another folder", "Delete"};
+        new AlertDialog.Builder(this).setTitle(path + " · " + size + " bytes")
+                .setItems(actions, (dialog, which) -> {
+                    switch (which) {
+                        case 0 -> probe.download(path, size);
+                        case 1 -> {
+                            if (!isDashboardPage()) status.setText("Dashboard not ready");
+                            else probe.importBrowsedFit(path, size);
+                        }
+                        case 2 -> watchNamePrompt("Rename file", path.substring(path.lastIndexOf('/') + 1),
+                                name -> confirmWatchMove(path,
+                                        FtsProbe.childPath(watchDirectory, name)));
+                        case 3 -> watchNamePrompt("Destination path (including file name)", path,
+                                target -> confirmWatchMove(path, target));
+                        case 4 -> new AlertDialog.Builder(this).setTitle("Delete watch file?")
+                                .setMessage(path + "\n\nThis permanently removes the watch copy.")
+                                .setNegativeButton("Cancel", null)
+                                .setPositiveButton("Delete", (d, w) -> probe.delete(path)).show();
+                        default -> { }
+                    }
+                }).show();
+    }
+
+    private void watchFolderActions(String path) {
+        String[] actions = {"Open folder", "Rename", "Move to another folder", "Delete empty folder"};
+        new AlertDialog.Builder(this).setTitle(path).setItems(actions, (dialog, which) -> {
+            switch (which) {
+                case 0 -> probe.browse(path);
+                case 1 -> watchNamePrompt("Rename folder", path.substring(path.lastIndexOf('/') + 1),
+                        name -> confirmWatchMove(path, FtsProbe.childPath(watchDirectory, name)));
+                case 2 -> watchNamePrompt("Destination folder path", path,
+                        target -> confirmWatchMove(path, target));
+                case 3 -> new AlertDialog.Builder(this).setTitle("Delete watch folder?")
+                        .setMessage(path + "\n\nOnly empty folders can be deleted.")
+                        .setNegativeButton("Cancel", null)
+                        .setPositiveButton("Delete", (d, w) -> probe.delete(path)).show();
+                default -> { }
+            }
+        }).show();
+    }
+
+    private void confirmWatchMove(String source, String destination) {
+        if (!destination.startsWith("/") || destination.equals(source)) {
+            status.setText("Enter a different absolute destination path");
+            return;
+        }
+        new AlertDialog.Builder(this).setTitle("Move watch file?")
+                .setMessage(source + "\n→ " + destination)
+                .setNegativeButton("Cancel", null)
+                .setPositiveButton("Move", (dialog, which) -> probe.move(source, destination)).show();
     }
 
     private void showFiles(List<FtsProbe.FitFile> files) {
@@ -440,6 +577,39 @@ public final class MainActivity extends Activity {
 
     @Override protected void onActivityResult(int request, int result, Intent data) {
         super.onActivityResult(request, result, data);
+        if (request == WATCH_SAVE_REQUEST) {
+            byte[] bytes = watchSaveBytes;
+            watchSaveBytes = null;
+            if (result == RESULT_OK && data != null && data.getData() != null && bytes != null) {
+                try (OutputStream output = getContentResolver().openOutputStream(data.getData(), "wt")) {
+                    if (output == null) throw new IllegalStateException("Cannot open save destination");
+                    output.write(bytes);
+                    status.setText("Saved verified watch file · " + bytes.length + " bytes");
+                } catch (Exception error) { status.setText("Save failed: " + error.getMessage()); }
+            }
+            return;
+        }
+        if (request == WATCH_UPLOAD_REQUEST) {
+            if (result == RESULT_OK && data != null && data.getData() != null) {
+                Uri source = data.getData();
+                String filename = null;
+                try (android.database.Cursor cursor = getContentResolver().query(source,
+                        new String[]{android.provider.OpenableColumns.DISPLAY_NAME}, null, null, null)) {
+                    if (cursor != null && cursor.moveToFirst()) filename = cursor.getString(0);
+                } catch (Exception error) { status.setText("Cannot read file name: " + error.getMessage()); }
+                if (filename != null) {
+                    watchNamePrompt("Upload to " + watchDirectory, filename, name -> {
+                        String target = FtsProbe.childPath(watchDirectory, name);
+                        new AlertDialog.Builder(this).setTitle("Upload watch file?")
+                                .setMessage(target + "\n\nExisting files will not be overwritten.")
+                                .setNegativeButton("Cancel", null)
+                                .setPositiveButton("Upload", (dialog, which) -> probe.upload(source, target))
+                                .show();
+                    });
+                }
+            }
+            return;
+        }
         if (request == EXPORT_REQUEST) {
             if (result == RESULT_OK && data != null && data.getData() != null && pendingExport != null) {
                 try (OutputStream out = getContentResolver().openOutputStream(data.getData(), "w")) {
